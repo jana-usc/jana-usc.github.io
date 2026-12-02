@@ -8,7 +8,7 @@
 #banner{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:.4em .9em;border-radius:12px;background:rgba(0,0,0,.6);
   color:#fff;font:bold 56px sans-serif;text-align:center;white-space:nowrap;text-shadow:0 2px 8px #000;pointer-events:none}
 #banner small{display:block;font-size:20px;font-weight:normal;margin-top:4px}</style>
-<p><button id="go" disabled>Run</button> <button id="rs" disabled>Reset</button> <button id="mode" disabled>Driver: AI</button> <button id="race" disabled>Race the AI</button>
+<p><button id="race" disabled>Race the AI</button>
   <span id="msg">Loading…</span></p>
 <div id="view"><canvas id="chase" style="width:800px"></canvas><div id="banner" hidden></div></div>
 <canvas id="eye" width="64" height="48" title="What the agent sees (64×48)"></canvas>
@@ -29,10 +29,9 @@ const XML = `<mujoco><option timestep=".1" integrator="Euler"><flag contact="dis
 ${sizes.map(r => `<body mocap="true"><geom size="${r}" rgba=".4 .38 .36 1"/></body>`).join('')}</worldbody></mujoco>`;
 const model = mj.MjModel.from_xml_string(XML), data = new mj.MjData(model);
 const ghost = new mj.MjData(model);  // race mode: the AI's rover, simulated separately so the rovers never interact
-let t = 0;
 
 function reset() {
-  data.qpos.fill(0); t = 0;
+  data.qpos.fill(0);
   for (let k = 0; k < K; k++) data.mocap_pos.set([3 + 60 * Math.random(), -8 + 16 * Math.random(), 0], 3 * k);
   mj.mj_forward(model, data);
 }
@@ -43,13 +42,6 @@ function drive(d, [steer, throttle], boost = 1) {  // advances the rover in `d` 
   mj.mj_step(model, d);
   const q = d.qpos, m = d.mocap_pos;
   return Math.abs(q[1]) > 7.7 || sizes.some((r, k) => Math.hypot(m[3 * k] - q[0], m[3 * k + 1] - q[1]) < r + 0.35);
-}
-
-function step(a) {  // returns reward and done; resets on done, like the training env
-  const x0 = data.qpos[0], hit = drive(data, a); t++;
-  const r = data.qpos[0] - x0 - 5 * hit, done = hit || t >= 300;
-  done ? reset() : mj.mj_forward(model, data);
-  return { r, done, hit };
 }
 
 // Raycaster mirroring mujoco_warp's camera renderer as mjlab configures it: no shadows or textures,
@@ -246,7 +238,6 @@ function frame() {
 const keys = new Set();
 addEventListener('keydown', e => keys.add(e.key.toLowerCase()));
 addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
-let ai = true, running = false, ret = 0, last = '';
 
 function agentView(d = data) {
   const eye = render(1, 64, 48, d);
@@ -258,38 +249,19 @@ const policy = async obs => [...(await session.run({ obs: new ort.Tensor('float3
 const human = () => [keys.has('a') - keys.has('d'), keys.has('w') - keys.has('s')];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function tick() {
-  const a = ai ? await policy(agentView()) : human();
-  prev = cur;
-  const { r, done, hit } = step(a);
-  synced(done); ret += r;
-  if (done) { last = `Last episode: ${hit ? 'crashed' : 'time limit'}, return ${ret.toFixed(1)}. `; ret = 0; }
-  $('msg').textContent = `${last}Step ${t}, return ${ret.toFixed(1)}, steer ${a[0].toFixed(2)}, throttle ${a[1].toFixed(2)}`;
-}
-
-let loop = Promise.resolve();
 const banner = (title, sub = '') => { $('banner').innerHTML = title ? `${title}<small>${sub}</small>` : ''; $('banner').hidden = !title; };
-function endRaceView() { banner(''); clearPowerups(); if (showGhost) { showGhost = finishLine.visible = false; reset(); synced(true); ret = 0; last = ''; } }
-$('go').onclick = () => {
-  endRaceView();
-  running = !running; $('go').textContent = running ? 'Pause' : 'Run';
-  if (running) loop = (async () => {
-    while (running) { const t0 = performance.now(); await tick(); await sleep(Math.max(0, 100 - (performance.now() - t0))); }
-  })();
-};
-$('rs').onclick = () => { banner(''); clearPowerups(); showGhost = finishLine.visible = false; reset(); synced(true); ret = 0; last = ''; if (ai) agentView(); $('msg').textContent = 'Reset.'; };
-$('mode').onclick = () => { ai = !ai; $('mode').textContent = `Driver: ${ai ? 'AI' : 'Human'}`; $('eye').style.opacity = ai ? 1 : 0.3; };
 
 // Human vs AI: both start at the origin in the same boulder field; first across the finish line wins, a crash loses.
 let racing = false;
-const lockUI = on => { $('go').disabled = $('rs').disabled = $('mode').disabled = on; $('race').textContent = on ? 'Abort race' : 'Race the AI'; };
-$('race').onclick = async () => {
-  if (racing) { racing = false; return; }
-  banner(''); racing = true; running = false; $('go').textContent = 'Run'; lockUI(true);
-  await loop;  // let a running Run loop finish its step
+function newField() {  // fresh boulders and powerups, both rovers at the start line
   reset(); ghost.qpos.fill(0); ghost.qvel.fill(0); ghost.mocap_pos.set(data.mocap_pos); mj.mj_forward(model, ghost);
   clearPowerups(); for (let i = 0; i < POWER.start; i++) spawnPowerup();
-  showGhost = finishLine.visible = true; synced(true); agentView(ghost); $('eye').style.opacity = 1;
+  showGhost = finishLine.visible = true; synced(true); agentView(ghost);
+}
+$('race').onclick = async () => {
+  if (racing) { racing = false; return; }
+  banner(''); racing = true; $('race').textContent = 'Abort race';
+  newField();
   for (const c of [3, 2, 1]) { if (!racing) break; $('msg').textContent = `Race starts in ${c}…`; await sleep(1000); }
   let n = 0, result = null; bH = bG = 0;
   while (racing && !result) {
@@ -308,10 +280,10 @@ $('race').onclick = async () => {
   if (result) banner(/draw/.test(result) ? 'DRAW' : /you win/i.test(result) ? 'YOU WIN!' : 'AI WINS',
                      /crash/.test(result) ? result.split(':')[0] : `in ${(n / 10).toFixed(1)} s`);
   else $('msg').textContent = 'Race aborted.';
-  bH = bG = 0; racing = false; lockUI(false); $('eye').style.opacity = ai ? 1 : 0.3;
+  bH = bG = 0; racing = false; $('race').textContent = 'Race the AI';
 };
 
-reset(); synced(true); agentView(); frame();
-$('go').disabled = $('rs').disabled = $('mode').disabled = $('race').disabled = false;
-$('msg').textContent = 'Ready.';
+newField(); frame();
+$('race').disabled = false;
+$('msg').textContent = '';
 </script>
