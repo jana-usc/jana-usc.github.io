@@ -16,7 +16,7 @@
 const MJ = 'https://cdn.jsdelivr.net/npm/@mujoco/mujoco@4.0.1/mujoco.js';
 // ---- env: same scene and step as data_ingestion/2_rl.ipynb, simulated by MuJoCo (WASM) ----
 const mj = await (await import(MJ)).default();
-const K = 112, sizes = Array.from({ length: K }, (_, i) => 0.3 + 0.5 * (i % 5) / 4);
+const K = 80, sizes = Array.from({ length: K }, (_, i) => 0.3 + 0.5 * (i % 5) / 4);
 const wheels = [-.25, 0, .25].flatMap(x => [-.27, .27].map(y =>
   `<geom type="cylinder" size=".1 .05" pos="${x} ${y} -.15" euler="90 0 0" rgba=".2 .2 .2 1"/>`)).join('');
 const XML = `<mujoco><option timestep=".1" integrator="Euler"><flag contact="disable" gravity="disable"/></option>
