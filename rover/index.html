@@ -1,0 +1,317 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rover Policy</title>
+<!-- Served by GitHub Pages at https://jana-usc.github.io/rover/. Locally: cd rover && python -m http.server, then open localhost:8000 -->
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<style>body{font:14px sans-serif;margin:16px}canvas{margin:4px;max-width:100%;vertical-align:top}#eye{width:256px;image-rendering:pixelated}
+#view{position:relative;display:inline-block;max-width:100%;vertical-align:top}
+#banner{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:.4em .9em;border-radius:12px;background:rgba(0,0,0,.6);
+  color:#fff;font:bold 56px sans-serif;text-align:center;white-space:nowrap;text-shadow:0 2px 8px #000;pointer-events:none}
+#banner small{display:block;font-size:20px;font-weight:normal;margin-top:4px}</style>
+<p><button id="go" disabled>Run</button> <button id="rs" disabled>Reset</button> <button id="mode" disabled>Driver: AI</button> <button id="race" disabled>Race the AI</button>
+  <span id="msg">Loading…</span></p>
+<div id="view"><canvas id="chase" style="width:800px"></canvas><div id="banner" hidden></div></div>
+<canvas id="eye" width="64" height="48" title="What the agent sees (64×48)"></canvas>
+<script type="module">
+const MJ = 'https://cdn.jsdelivr.net/npm/@mujoco/mujoco@4.0.1/mujoco.js';
+// ---- env: same scene and step as data_ingestion/2_rl.ipynb, simulated by MuJoCo (WASM) ----
+const mj = await (await import(MJ)).default();
+const K = 112, sizes = Array.from({ length: K }, (_, i) => 0.3 + 0.5 * (i % 5) / 4);
+const wheels = [-.25, 0, .25].flatMap(x => [-.27, .27].map(y =>
+  `<geom type="cylinder" size=".1 .05" pos="${x} ${y} -.15" euler="90 0 0" rgba=".2 .2 .2 1"/>`)).join('');
+const XML = `<mujoco><option timestep=".1" integrator="Euler"><flag contact="disable" gravity="disable"/></option>
+<worldbody><light directional="true" dir="-.3 .3 -1"/>
+<geom type="plane" size="80 80 .1" pos="30 0 0" rgba=".8 .45 .25 1"/>
+<geom type="box" size="80 .3 .6" pos="30 8.3 0" rgba=".5 .25 .15 1"/><geom type="box" size="80 .3 .6" pos="30 -8.3 0" rgba=".5 .25 .15 1"/>
+<body pos="0 0 .3"><joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="hinge" axis="0 0 1"/>
+<geom type="box" size=".3 .2 .1" rgba=".9 .9 .9 1"/><geom type="cylinder" size=".03 .25" pos="0 .1 .3" rgba=".9 .9 .9 1"/>${wheels}
+<camera name="chase" pos="-2.5 0 1.2" xyaxes="0 -1 0 .4 0 1"/><camera name="eye" pos=".3 0 .4" xyaxes="0 -1 0 .3 0 1" fovy="70"/></body>
+${sizes.map(r => `<body mocap="true"><geom size="${r}" rgba=".4 .38 .36 1"/></body>`).join('')}</worldbody></mujoco>`;
+const model = mj.MjModel.from_xml_string(XML), data = new mj.MjData(model);
+const ghost = new mj.MjData(model);  // race mode: the AI's rover, simulated separately so the rovers never interact
+let t = 0;
+
+function reset() {
+  data.qpos.fill(0); t = 0;
+  for (let k = 0; k < K; k++) data.mocap_pos.set([3 + 60 * Math.random(), -8 + 16 * Math.random(), 0], 3 * k);
+  mj.mj_forward(model, data);
+}
+
+function drive(d, [steer, throttle], boost = 1) {  // advances the rover in `d` one step; returns whether it hit a boulder or wall
+  const c = v => Math.max(-1, Math.min(1, v)), v = boost * (c(throttle) + 1), th = d.qpos[2];
+  d.qvel.set([v * Math.cos(th), v * Math.sin(th), 1.5 * c(steer)]);
+  mj.mj_step(model, d);
+  const q = d.qpos, m = d.mocap_pos;
+  return Math.abs(q[1]) > 7.7 || sizes.some((r, k) => Math.hypot(m[3 * k] - q[0], m[3 * k + 1] - q[1]) < r + 0.35);
+}
+
+function step(a) {  // returns reward and done; resets on done, like the training env
+  const x0 = data.qpos[0], hit = drive(data, a); t++;
+  const r = data.qpos[0] - x0 - 5 * hit, done = hit || t >= 300;
+  done ? reset() : mj.mj_forward(model, data);
+  return { r, done, hit };
+}
+
+// Raycaster mirroring mujoco_warp's camera renderer as mjlab configures it: no shadows or textures,
+// black background, headlight + scene light with Phong diffuse/specular (default material).
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], norm = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
+const LIGHT = norm([.3, -.3, 1]);  // direction towards the scene light
+
+function hitGeom(type, s, p, v) {  // ray p + t v in the geom frame -> [t, normal] or null
+  if (type === 0) {  // plane (front face, finite size)
+    if (v[2] > -1e-15) return null;
+    const t = -p[2] / v[2], x = p[0] + t * v[0], y = p[1] + t * v[1];
+    return t >= 0 && Math.abs(x) <= s[0] && Math.abs(y) <= s[1] ? [t, [0, 0, 1]] : null;
+  }
+  if (type === 2) {  // sphere
+    const b = dot(v, p), c = dot(p, p) - s[0] * s[0], disc = b * b - c;
+    if (disc < 0) return null;
+    const t = -b - Math.sqrt(disc);
+    return t >= 0 ? [t, [0, 1, 2].map(i => (p[i] + t * v[i]) / s[0])] : null;
+  }
+  let best = null;
+  const take = (t, n) => { if (t >= 0 && (!best || t < best[0])) best = [t, n]; };
+  if (type === 5) {  // cylinder: side, then caps
+    const a = v[0] * v[0] + v[1] * v[1], b = p[0] * v[0] + p[1] * v[1], c = p[0] * p[0] + p[1] * p[1] - s[0] * s[0], disc = b * b - a * c;
+    if (a > 0 && disc >= 0) {
+      const t = (-b - Math.sqrt(disc)) / a;
+      if (Math.abs(p[2] + t * v[2]) <= s[1]) take(t, [(p[0] + t * v[0]) / s[0], (p[1] + t * v[1]) / s[0], 0]);
+    }
+    for (const h of [s[1], -s[1]]) {
+      const t = (h - p[2]) / v[2], x = p[0] + t * v[0], y = p[1] + t * v[1];
+      if (x * x + y * y <= s[0] * s[0]) take(t, [0, 0, Math.sign(h)]);
+    }
+  } else if (type === 6) {  // box: slab method
+    let t0 = -Infinity, t1 = Infinity, n;
+    for (let i = 0; i < 3; i++) {
+      const a = (-s[i] - p[i]) / v[i], b = (s[i] - p[i]) / v[i], lo = Math.min(a, b);
+      if (lo > t0) { t0 = lo; n = [0, 0, 0]; n[i] = -Math.sign(v[i]); }
+      t1 = Math.min(t1, Math.max(a, b));
+    }
+    if (t0 <= t1) take(t0, n);
+  }
+  return best;
+}
+
+function render(cam, W, H, d = data) {  // RGBA pixels from camera `cam` in sim state `d`
+  const n = model.ngeom, type = model.geom_type, size = model.geom_size, rgba = model.geom_rgba;
+  const gx = d.geom_xpos, gm = d.geom_xmat, o = d.cam_xpos.slice(3 * cam, 3 * cam + 3), cm = d.cam_xmat.slice(9 * cam, 9 * cam + 9);
+  const headlight = [cm[2], cm[5], cm[8]], hh = Math.tan(model.cam_fovy[cam] * Math.PI / 360), hw = hh * W / H;
+  const geoms = Array.from({ length: n }, (_, g) => {  // [type, size, rotation, camera origin in geom frame (R^T (o - pos))]
+    const R = [...gm.slice(9 * g, 9 * g + 9)], dp = [0, 1, 2].map(i => o[i] - gx[3 * g + i]);
+    return [type[g], [...size.slice(3 * g, 3 * g + 3)], R, [0, 1, 2].map(j => R[j] * dp[0] + R[3 + j] * dp[1] + R[6 + j] * dp[2])];
+  });
+  const img = new Uint8ClampedArray(W * H * 4), v = [0, 0, 0];
+  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+    const l = norm([-hw + 2 * hw * (px + .5) / W, hh - 2 * hh * (py + .5) / H, -1]);
+    const d = [0, 1, 2].map(i => cm[3 * i] * l[0] + cm[3 * i + 1] * l[1] + cm[3 * i + 2] * l[2]);
+    let best = null, bg = -1;
+    for (let g = 0; g < n; g++) {  // nearest hit; ray direction into the geom frame is R^T d
+      const R = geoms[g][2];
+      v[0] = R[0] * d[0] + R[3] * d[1] + R[6] * d[2]; v[1] = R[1] * d[0] + R[4] * d[1] + R[7] * d[2]; v[2] = R[2] * d[0] + R[5] * d[1] + R[8] * d[2];
+      const h = hitGeom(geoms[g][0], geoms[g][1], geoms[g][3], v);
+      if (h && (!best || h[0] < best[0])) { best = h; bg = g; }
+    }
+    const k = 4 * (py * W + px);
+    img[k + 3] = 255;
+    if (!best) continue;  // background stays black
+    const R = geoms[bg][2], n0 = best[1], N = [0, 1, 2].map(i => R[3 * i] * n0[0] + R[3 * i + 1] * n0[1] + R[3 * i + 2] * n0[2]);
+    const V = d.map(x => -x), base = [0, 1, 2].map(i => rgba[4 * bg + i]);
+    let diff = 0.1, spec = 0;  // headlight ambient
+    for (const [L, ld, ls] of [[LIGHT, .7, .3], [headlight, .4, .5]]) {
+      const nl = dot(N, L);
+      if (nl <= 0) continue;
+      diff += ld * nl;
+      spec += ls * 0.5 * Math.max(0, dot(N, norm([0, 1, 2].map(i => L[i] + V[i])))) ** 64;
+    }
+    for (let i = 0; i < 3; i++) img[k + i] = Math.floor(255 * Math.min(1, base[i] * diff + spec));
+  }
+  return img;
+}
+// ---- UI ----
+const $ = id => document.getElementById(id);
+const session = await ort.InferenceSession.create('rover_agent.onnx');
+const THREE = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js');
+
+// Chase view: three.js meshes posed from MuJoCo each display frame, interpolated between 10 Hz sim steps.
+const gl = new THREE.WebGLRenderer({ canvas: $('chase'), antialias: true });
+gl.setPixelRatio(devicePixelRatio); gl.setSize(800, 600, false);
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(75, 4 / 3, 0.05, 300);
+scene.background = new THREE.Color(0x0b0b12);
+scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.5); sun.position.set(.3, -.3, 1); scene.add(sun);
+const meshes = Array.from({ length: model.ngeom }, (_, g) => {
+  const [a, b, c] = model.geom_size.slice(3 * g, 3 * g + 3), [r, gr, bl] = model.geom_rgba.slice(4 * g, 4 * g + 3);
+  const geo = { 0: () => new THREE.PlaneGeometry(2 * a, 2 * b), 2: () => new THREE.SphereGeometry(a, 32, 16),
+    5: () => new THREE.CylinderGeometry(a, a, 2 * b, 24).rotateX(Math.PI / 2), 6: () => new THREE.BoxGeometry(2 * a, 2 * b, 2 * c) }[model.geom_type[g]]();
+  const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: new THREE.Color().setRGB(r, gr, bl, THREE.SRGBColorSpace) }));
+  mesh.matrixAutoUpdate = false; scene.add(mesh); return mesh;
+});
+// Race mode: translucent copy of the rover's geoms posed from `ghost`, plus a finish line (display only; not in the agent's view).
+const FINISH = 65, ghostMat = new THREE.MeshLambertMaterial({ color: 0x55ccff, transparent: true, opacity: 0.45, depthWrite: false });
+const ghostMeshes = meshes.map((mesh, g) => {
+  if (model.geom_bodyid[g] !== 1) return null;
+  const m = new THREE.Mesh(mesh.geometry, ghostMat); m.matrixAutoUpdate = false; m.visible = false; scene.add(m); return m;
+});
+const finishLine = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 16.6), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+finishLine.position.set(FINISH, 0, 0.01); finishLine.visible = false; scene.add(finishLine);
+let showGhost = false;
+// Race wheel trails: one line per rear wheel per rover, extended every sim step.
+const TRAIL = 4000, trails = [[0x3a2010, data], [0x55ccff, ghost]].flatMap(([color, d]) => [-.27, .27].map(side => {
+  const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * TRAIL), 3));
+  const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color })); line.frustumCulled = false; scene.add(line);
+  return { line, d, side, n: 0 };
+}));
+function clearTrails() { trails.forEach(tr => { tr.n = 0; tr.line.geometry.setDrawRange(0, 0); }); }
+function extendTrails() {
+  for (const tr of trails) {
+    if (tr.n >= TRAIL || (tr.d === ghost && !showGhost)) continue;
+    const [x, y, th] = tr.d.qpos, c = Math.cos(th), s = Math.sin(th), pos = tr.line.geometry.attributes.position;
+    pos.setXYZ(tr.n++, x - .25 * c - tr.side * s, y - .25 * s + tr.side * c, 0.02);
+    pos.needsUpdate = true; tr.line.geometry.setDrawRange(0, tr.n);
+  }
+}
+clearTrails();
+// Race powerups (display only, so the agent can't see them): touching one multiplies top speed by POWER.speed for POWER.steps sim steps.
+const POWER = { start: 8, every: 20, max: 12, steps: 30, speed: 1.4, reach: 0.95 };
+const powerGeo = new THREE.OctahedronGeometry(0.35), powerMat = new THREE.MeshBasicMaterial({ color: 0xffdd33 });
+let powerups = [];
+function spawnPowerup() {  // random spot in the boulder field, clear of boulders
+  const m = data.mocap_pos;
+  for (let tries = 0; tries < 50; tries++) {
+    const x = 5 + 58 * Math.random(), y = -7 + 14 * Math.random();
+    if (sizes.some((r, k) => Math.hypot(m[3 * k] - x, m[3 * k + 1] - y) < r + 0.8)) continue;
+    const mesh = new THREE.Mesh(powerGeo, powerMat); mesh.position.set(x, y, 0.5); scene.add(mesh);
+    return powerups.push({ x, y, mesh });
+  }
+}
+function clearPowerups() { powerups.forEach(p => scene.remove(p.mesh)); powerups = []; }
+function collect(d) {  // removes and reports a powerup the rover in `d` is touching
+  const i = powerups.findIndex(p => Math.hypot(p.x - d.qpos[0], p.y - d.qpos[1]) < POWER.reach);
+  if (i < 0) return false;
+  scene.remove(powerups[i].mesh); powerups.splice(i, 1); return true;
+}
+// Boost glow: pulsing yellow emissive on the rover's own geoms plus an additive halo around it.
+let bH = 0, bG = 0;  // race boost steps left: human, AI
+const glowParts = [[meshes.filter((m, g) => model.geom_bodyid[g] === 1).map(m => m.material), 0], [[ghostMat], 4]].map(([mats, j]) => {
+  mats.forEach(m => m.emissive.setHex(0xffcc00));
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(0.9, 24, 12), new THREE.MeshBasicMaterial({
+    color: 0xffcc00, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  halo.visible = false; scene.add(halo);
+  return { mats, j, halo };
+});
+function glow(snap, now) {
+  const pulse = 0.55 + 0.45 * Math.sin(now / 80);
+  glowParts.forEach(({ mats, j, halo }, r) => {
+    const on = (r ? bG && showGhost : bH) > 0, p = snap[j];
+    mats.forEach(m => { m.emissiveIntensity = on ? pulse : 0; });
+    halo.visible = !!on; halo.material.opacity = 0.35 * pulse;
+    halo.position.set(p[3 * ROVER], p[3 * ROVER + 1], p[3 * ROVER + 2]); halo.scale.setScalar(1 + 0.15 * pulse);
+  });
+}
+// Chase view camera: behind and above the rover with a wide FOV, eased towards its target (snaps on episode reset).
+const ROVER = ghostMeshes.findIndex(m => m), follow = { pos: new THREE.Vector3(), look: new THREE.Vector3(), t: 0, on: false };
+function followCamera(gx, gm) {
+  const i = ROVER, p = new THREE.Vector3(gx[3 * i], gx[3 * i + 1], gx[3 * i + 2]), f = new THREE.Vector3(gm[9 * i], gm[9 * i + 3], 0).normalize();
+  const pos = p.clone().addScaledVector(f, -5).setZ(3), look = p.clone().addScaledVector(f, 5);
+  const now = performance.now(), k = follow.on ? 1 - Math.exp(-(now - follow.t) / 350) : 1;  // ~0.35 s time constant
+  follow.pos.lerp(pos, k); follow.look.lerp(look, k); follow.t = now; follow.on = true;
+  camera.position.copy(follow.pos); camera.up.set(0, 0, 1); camera.lookAt(follow.look);
+  camera.updateMatrix(); camera.matrixWorldNeedsUpdate = true;
+}
+camera.matrixAutoUpdate = false;  // MuJoCo and three.js cameras both look down -z with y up
+
+const snapshot = () => [...['geom_xpos', 'geom_xmat', 'cam_xpos', 'cam_xmat'].map(k => Float64Array.from(data[k])),
+                        ...['geom_xpos', 'geom_xmat'].map(k => Float64Array.from(ghost[k]))];
+let prev, cur, tStep = 0;
+function synced(jump) { cur = snapshot(); prev = jump ? cur : prev; tStep = performance.now(); if (jump) { follow.on = false; clearTrails(); } extendTrails(); }
+function pose(obj, p, m, i) {
+  const [a, b, c, d, e, f, g, h, k] = m.subarray(9 * i, 9 * i + 9);
+  obj.matrix.set(a, b, c, p[3 * i], d, e, f, p[3 * i + 1], g, h, k, p[3 * i + 2], 0, 0, 0, 1);
+  obj.matrixWorldNeedsUpdate = true;
+}
+function frame() {
+  const s = Math.min(1, (performance.now() - tStep) / 100), [gx, gm, cx, cm, hx, hm] = cur.map((c, j) => c.map((v, i) => prev[j][i] + s * (v - prev[j][i])));
+  meshes.forEach((mesh, g) => pose(mesh, gx, gm, g));
+  trails.forEach(tr => { tr.line.visible = tr.d === data || showGhost; });
+  followCamera(gx, gm);
+  const now = performance.now();
+  glow([gx, , , , hx], now);
+  powerups.forEach((p, i) => { p.mesh.rotation.z = now / 400 + i; p.mesh.position.z = 0.5 + 0.1 * Math.sin(now / 300 + i); });
+  ghostMeshes.forEach((m, g) => { if (m && (m.visible = showGhost)) pose(m, hx, hm, g); });
+  gl.render(scene, camera); requestAnimationFrame(frame);
+}
+
+// Drivers: the agent sees the exact 64x48 camera image it was trained on; the human uses WASD.
+const keys = new Set();
+addEventListener('keydown', e => keys.add(e.key.toLowerCase()));
+addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+let ai = true, running = false, ret = 0, last = '';
+
+function agentView(d = data) {
+  const eye = render(1, 64, 48, d);
+  $('eye').getContext('2d').putImageData(new ImageData(eye, 64, 48), 0, 0);
+  return Float32Array.from({ length: 48 * 64 * 3 }, (_, i) => eye[4 * Math.floor(i / 3) + i % 3]);
+}
+
+const policy = async obs => [...(await session.run({ obs: new ort.Tensor('float32', obs, [1, 48, 64, 3]) })).action.data];
+const human = () => [keys.has('a') - keys.has('d'), keys.has('w') - keys.has('s')];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function tick() {
+  const a = ai ? await policy(agentView()) : human();
+  prev = cur;
+  const { r, done, hit } = step(a);
+  synced(done); ret += r;
+  if (done) { last = `Last episode: ${hit ? 'crashed' : 'time limit'}, return ${ret.toFixed(1)}. `; ret = 0; }
+  $('msg').textContent = `${last}Step ${t}, return ${ret.toFixed(1)}, steer ${a[0].toFixed(2)}, throttle ${a[1].toFixed(2)}`;
+}
+
+let loop = Promise.resolve();
+const banner = (title, sub = '') => { $('banner').innerHTML = title ? `${title}<small>${sub}</small>` : ''; $('banner').hidden = !title; };
+function endRaceView() { banner(''); clearPowerups(); if (showGhost) { showGhost = finishLine.visible = false; reset(); synced(true); ret = 0; last = ''; } }
+$('go').onclick = () => {
+  endRaceView();
+  running = !running; $('go').textContent = running ? 'Pause' : 'Run';
+  if (running) loop = (async () => {
+    while (running) { const t0 = performance.now(); await tick(); await sleep(Math.max(0, 100 - (performance.now() - t0))); }
+  })();
+};
+$('rs').onclick = () => { banner(''); clearPowerups(); showGhost = finishLine.visible = false; reset(); synced(true); ret = 0; last = ''; if (ai) agentView(); $('msg').textContent = 'Reset.'; };
+$('mode').onclick = () => { ai = !ai; $('mode').textContent = `Driver: ${ai ? 'AI' : 'Human'}`; $('eye').style.opacity = ai ? 1 : 0.3; };
+
+// Human vs AI: both start at the origin in the same boulder field; first across the finish line wins, a crash loses.
+let racing = false;
+const lockUI = on => { $('go').disabled = $('rs').disabled = $('mode').disabled = on; $('race').textContent = on ? 'Abort race' : 'Race the AI'; };
+$('race').onclick = async () => {
+  if (racing) { racing = false; return; }
+  banner(''); racing = true; running = false; $('go').textContent = 'Run'; lockUI(true);
+  await loop;  // let a running Run loop finish its step
+  reset(); ghost.qpos.fill(0); ghost.qvel.fill(0); ghost.mocap_pos.set(data.mocap_pos); mj.mj_forward(model, ghost);
+  clearPowerups(); for (let i = 0; i < POWER.start; i++) spawnPowerup();
+  showGhost = finishLine.visible = true; synced(true); agentView(ghost); $('eye').style.opacity = 1;
+  for (const c of [3, 2, 1]) { if (!racing) break; $('msg').textContent = `Race starts in ${c}…`; await sleep(1000); }
+  let n = 0, result = null; bH = bG = 0;
+  while (racing && !result) {
+    const t0 = performance.now(), g = await policy(agentView(ghost)), h = human();
+    prev = cur;
+    const hitH = drive(data, h, bH ? POWER.speed : 1), hitG = drive(ghost, g, bG ? POWER.speed : 1); n++;
+    bH = collect(data) ? POWER.steps : Math.max(0, bH - 1); bG = collect(ghost) ? POWER.steps : Math.max(0, bG - 1);
+    if (n % POWER.every === 0 && powerups.length < POWER.max) spawnPowerup();
+    mj.mj_forward(model, data); mj.mj_forward(model, ghost); synced(false);
+    const xH = data.qpos[0], xG = ghost.qpos[0], inH = xH >= FINISH, inG = xG >= FINISH;
+    result = hitH && hitG ? 'Both crashed: draw.' : hitH ? 'You crashed: AI wins.' : hitG ? 'AI crashed: you win!'
+      : inH && inG ? 'Photo finish: draw.' : inH ? 'You win!' : inG ? 'AI wins.' : null;
+    $('msg').textContent = `${result ? result + ' ' : ''}Race ${(n / 10).toFixed(1)} s: you ${xH.toFixed(1)} m${bH ? ' ⚡' : ''}, AI ${xG.toFixed(1)} m${bG ? ' ⚡' : ''}, finish ${FINISH} m`;
+    if (!result) await sleep(Math.max(0, 100 - (performance.now() - t0)));
+  }
+  if (result) banner(/draw/.test(result) ? 'DRAW' : /you win/i.test(result) ? 'YOU WIN!' : 'AI WINS',
+                     /crash/.test(result) ? result.split(':')[0] : `in ${(n / 10).toFixed(1)} s`);
+  else $('msg').textContent = 'Race aborted.';
+  bH = bG = 0; racing = false; lockUI(false); $('eye').style.opacity = ai ? 1 : 0.3;
+};
+
+reset(); synced(true); agentView(); frame();
+$('go').disabled = $('rs').disabled = $('mode').disabled = $('race').disabled = false;
+$('msg').textContent = 'Ready.';
+</script>
