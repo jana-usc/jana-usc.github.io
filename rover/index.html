@@ -3,15 +3,38 @@
 <title>Rover Policy</title>
 <!-- Served by GitHub Pages at https://jana-usc.github.io/rover/. Locally: cd rover && python -m http.server, then open localhost:8000 -->
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
-<style>body{font:14px sans-serif;margin:16px}canvas{margin:4px;max-width:100%;vertical-align:top}#eye{width:256px;image-rendering:pixelated}
-#view{position:relative;display:inline-block;max-width:100%;vertical-align:top}
-#banner{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:.4em .9em;border-radius:12px;background:rgba(0,0,0,.6);
-  color:#fff;font:bold 56px sans-serif;text-align:center;white-space:nowrap;text-shadow:0 2px 8px #000;pointer-events:none}
-#banner small{display:block;font-size:20px;font-weight:normal;margin-top:4px}</style>
-<p><button id="race" disabled>Race the AI</button>
-  <span id="msg">Loading…</span></p>
-<div id="view"><canvas id="chase" style="width:800px"></canvas><div id="banner" hidden></div></div>
-<canvas id="eye" width="64" height="48" title="What the agent sees (64×48)"></canvas>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0b12;font:14px sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+#chase{position:fixed;inset:0;width:100%;height:100%;display:block}
+#banner{position:fixed;left:50%;top:45%;transform:translate(-50%,-50%);max-width:88vw;padding:.4em .9em;border-radius:14px;background:rgba(0,0,0,.6);
+  color:#fff;font:bold clamp(28px,7vw,56px) sans-serif;text-align:center;text-shadow:0 2px 8px #000;pointer-events:none}
+#banner small{display:block;font-size:clamp(14px,3.6vw,20px);font-weight:normal;margin-top:6px;line-height:1.4}
+#side{position:fixed;top:calc(10px + env(safe-area-inset-top));right:calc(10px + env(safe-area-inset-right));width:min(256px,38vw);
+  padding:8px;border-radius:10px;background:rgba(0,0,0,.5);color:#eee;font-size:12px;pointer-events:none}
+#side h2{margin:0 0 6px;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:#bbb}
+#eye{display:block;width:100%;image-rendering:pixelated;border-radius:4px}
+.act{display:flex;align-items:center;gap:6px;margin:6px 0 0}.act span{width:22px;text-align:center;color:#aaa}
+.act b{width:52px;font-weight:600}.act i{width:34px;text-align:right;font-style:normal;font-variant-numeric:tabular-nums}
+.track{position:relative;flex:1;height:10px;border-radius:5px;background:rgba(255,255,255,.22);overflow:hidden}
+.track div{position:absolute;top:0;bottom:0;background:#4c9cf0;transition:left .1s,width .1s}
+.track.mid:after{content:"";position:absolute;left:50%;top:0;bottom:0;width:1px;background:#ccc}
+@media (max-width:520px){.act b{display:none}.act i{display:none}}
+#pad{display:none}
+@media (pointer:coarse){#pad{display:block}}
+#pad button{position:fixed;bottom:calc(18px + env(safe-area-inset-bottom));width:72px;height:72px;border-radius:50%;border:2px solid rgba(255,255,255,.5);
+  background:rgba(0,0,0,.35);color:#fff;font-size:28px;touch-action:none}
+#pad button.on{background:rgba(76,156,240,.6)}
+</style>
+<canvas id="chase"></canvas>
+<div id="banner">Loading…</div>
+<div id="side"><h2>AI's camera</h2><canvas id="eye" width="64" height="48"></canvas>
+  <div class="act"><b>Steer</b><span>L</span><div class="track mid"><div id="steer"></div></div><span>R</span><i id="steerV"></i></div>
+  <div class="act"><b>Throttle</b><span>0</span><div class="track"><div id="thr"></div></div><span>max</span><i id="thrV"></i></div></div>
+<div id="pad">
+  <button data-k="a" style="left:calc(18px + env(safe-area-inset-left))">◀</button><button data-k="d" style="left:calc(102px + env(safe-area-inset-left))">▶</button>
+  <button data-k="s" style="right:calc(102px + env(safe-area-inset-right))">▼</button><button data-k="w" style="right:calc(18px + env(safe-area-inset-right))">▲</button>
+</div>
 <script type="module">
 const MJ = 'https://cdn.jsdelivr.net/npm/@mujoco/mujoco@4.0.1/mujoco.js';
 // ---- env: same scene and step as data_ingestion/2_rl.ipynb, simulated by MuJoCo (WASM) ----
@@ -127,8 +150,15 @@ const THREE = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/thr
 
 // Chase view: three.js meshes posed from MuJoCo each display frame, interpolated between 10 Hz sim steps.
 const gl = new THREE.WebGLRenderer({ canvas: $('chase'), antialias: true });
-gl.setPixelRatio(devicePixelRatio); gl.setSize(800, 600, false);
+gl.setPixelRatio(Math.min(devicePixelRatio, 2));
 const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(75, 4 / 3, 0.05, 300);
+function fit() {  // fill the window; on narrow/portrait screens widen the vertical FOV to keep ~the 4:3 horizontal view (capped)
+  const w = innerWidth, h = innerHeight, hHalf = Math.atan(Math.tan(37.5 * Math.PI / 180) * 4 / 3);
+  gl.setSize(w, h, false); camera.aspect = w / h;
+  camera.fov = Math.min(100, Math.max(75, 2 * Math.atan(Math.tan(hHalf) / camera.aspect) * 180 / Math.PI));
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', fit); fit();
 scene.background = new THREE.Color(0x0b0b12);
 scene.add(new THREE.AmbientLight(0xffffff, 0.6));
 const sun = new THREE.DirectionalLight(0xffffff, 2.5); sun.position.set(.3, -.3, 1); scene.add(sun);
@@ -222,22 +252,45 @@ function pose(obj, p, m, i) {
   obj.matrix.set(a, b, c, p[3 * i], d, e, f, p[3 * i + 1], g, h, k, p[3 * i + 2], 0, 0, 0, 1);
   obj.matrixWorldNeedsUpdate = true;
 }
+// Corner-wheel steering (display only): each corner wheel points along its own ground velocity v·x + ω×r,
+// so the wheels show the commanded turn (Ackermann-style, inner wheel sharper; spin-in-place at zero speed).
+const clamp1 = v => Math.max(-1, Math.min(1, v)), cmd = [[0, 0, 1], [0, 0, 1]];  // [steer, throttle, boost] for human, AI
+const corners = meshes.map((_, g) => model.geom_bodyid[g] === 1 && model.geom_type[g] === 5 && Math.abs(model.geom_pos[3 * g]) > 0.2
+  ? [model.geom_pos[3 * g], model.geom_pos[3 * g + 1]] : null);
+const wheelAngle = [new Map(), new Map()];
+function steerWheel(obj, g, r) {
+  const [x, y] = corners[g], [s, th, b] = cmd[r], v = b * (clamp1(th) + 1), w = 1.5 * clamp1(s);
+  let target = Math.abs(w) < 1e-3 ? 0 : Math.atan2(w * x, v - w * y);
+  if (target > Math.PI / 2) target -= Math.PI; else if (target < -Math.PI / 2) target += Math.PI;  // a wheel can roll backwards
+  const a = (wheelAngle[r].get(g) ?? 0) + 0.35 * (target - (wheelAngle[r].get(g) ?? 0));  // ease between 10 Hz commands
+  wheelAngle[r].set(g, a);
+  const p = new THREE.Vector3().setFromMatrixPosition(obj.matrix);
+  obj.matrix.setPosition(0, 0, 0).premultiply(new THREE.Matrix4().makeRotationZ(a)).setPosition(p);
+}
 function frame() {
   const s = Math.min(1, (performance.now() - tStep) / 100), [gx, gm, cx, cm, hx, hm] = cur.map((c, j) => c.map((v, i) => prev[j][i] + s * (v - prev[j][i])));
-  meshes.forEach((mesh, g) => pose(mesh, gx, gm, g));
+  meshes.forEach((mesh, g) => { pose(mesh, gx, gm, g); if (corners[g]) steerWheel(mesh, g, 0); });
   trails.forEach(tr => { tr.line.visible = tr.d === data || showGhost; });
   followCamera(gx, gm);
   const now = performance.now();
   glow([gx, , , , hx], now);
   powerups.forEach((p, i) => { p.mesh.rotation.z = now / 400 + i; p.mesh.position.z = 0.5 + 0.1 * Math.sin(now / 300 + i); });
-  ghostMeshes.forEach((m, g) => { if (m && (m.visible = showGhost)) pose(m, hx, hm, g); });
+  ghostMeshes.forEach((m, g) => { if (m && (m.visible = showGhost)) { pose(m, hx, hm, g); if (corners[g]) steerWheel(m, g, 1); } });
   gl.render(scene, camera); requestAnimationFrame(frame);
 }
 
 // Drivers: the agent sees the exact 64x48 camera image it was trained on; the human uses WASD.
 const keys = new Set();
-addEventListener('keydown', e => keys.add(e.key.toLowerCase()));
-addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+const arrows = { arrowleft: 'a', arrowright: 'd', arrowup: 'w', arrowdown: 's' }, key = e => arrows[e.key.toLowerCase()] ?? e.key.toLowerCase();
+addEventListener('keydown', e => { keys.add(key(e)); if (e.code === 'Space' || key(e) in { w: 1, a: 1, s: 1, d: 1 }) e.preventDefault(); if (e.code === 'Space') play(); });
+addEventListener('keyup', e => keys.delete(key(e)));
+for (const b of document.querySelectorAll('#pad button')) {  // touch controls hold the matching key
+  const up = () => { keys.delete(b.dataset.k); b.classList.remove('on'); };
+  b.onpointerdown = e => { b.setPointerCapture(e.pointerId); keys.add(b.dataset.k); b.classList.add('on'); };
+  b.onpointerup = b.onpointercancel = b.onlostpointercapture = up;
+}
+addEventListener('pointerdown', () => play());
+addEventListener('contextmenu', e => e.preventDefault());
 
 function agentView(d = data) {
   const eye = render(1, 64, 48, d);
@@ -246,6 +299,12 @@ function agentView(d = data) {
 }
 
 const policy = async obs => [...(await session.run({ obs: new ort.Tensor('float32', obs, [1, 48, 64, 3]) })).action.data];
+function showAction([s, th]) {  // AI action bars: steer fills from the centre, throttle from the left
+  s = clamp1(s); th = clamp1(th);
+  Object.assign($('steer').style, { left: `${50 - Math.max(0, s) * 50}%`, width: `${Math.abs(s) * 50}%` });
+  Object.assign($('thr').style, { left: '0', width: `${(th + 1) * 50}%` });
+  $('steerV').textContent = s.toFixed(2); $('thrV').textContent = th.toFixed(2);
+}
 const human = () => [keys.has('a') - keys.has('d'), keys.has('w') - keys.has('s')];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -256,17 +315,22 @@ let racing = false;
 function newField() {  // fresh boulders and powerups, both rovers at the start line
   reset(); ghost.qpos.fill(0); ghost.qvel.fill(0); ghost.mocap_pos.set(data.mocap_pos); mj.mj_forward(model, ghost);
   clearPowerups(); for (let i = 0; i < POWER.start; i++) spawnPowerup();
-  showGhost = finishLine.visible = true; synced(true); agentView(ghost);
+  showGhost = finishLine.visible = true; synced(true); agentView(ghost); idle();
 }
-$('race').onclick = async () => {
-  if (racing) { racing = false; return; }
-  banner(''); racing = true; $('race').textContent = 'Abort race';
+function idle() { cmd[0] = [0, 0, 1]; cmd[1] = [0, 0, 1]; showAction([0, -1]); }  // wheels straight, AI bars at rest
+const touch = matchMedia('(pointer: coarse)').matches, again = `${touch ? 'Tap' : 'Tap or press Space'} to play again`;
+let ready = false, lockUntil = 0;
+async function play() {
+  if (!ready || racing || performance.now() < lockUntil) return;
+  racing = true;
   newField();
-  for (const c of [3, 2, 1]) { if (!racing) break; $('msg').textContent = `Race starts in ${c}…`; await sleep(1000); }
+  for (const c of [3, 2, 1]) { banner(String(c)); await sleep(1000); }
+  banner('GO!'); setTimeout(() => { if ($('banner').textContent === 'GO!') banner(''); }, 700);
   let n = 0, result = null; bH = bG = 0;
-  while (racing && !result) {
+  while (!result) {
     const t0 = performance.now(), g = await policy(agentView(ghost)), h = human();
     prev = cur;
+    cmd[0] = [...h, bH ? POWER.speed : 1]; cmd[1] = [...g, bG ? POWER.speed : 1]; showAction(g);
     const hitH = drive(data, h, bH ? POWER.speed : 1), hitG = drive(ghost, g, bG ? POWER.speed : 1); n++;
     bH = collect(data) ? POWER.steps : Math.max(0, bH - 1); bG = collect(ghost) ? POWER.steps : Math.max(0, bG - 1);
     if (n % POWER.every === 0 && powerups.length < POWER.max) spawnPowerup();
@@ -274,16 +338,14 @@ $('race').onclick = async () => {
     const xH = data.qpos[0], xG = ghost.qpos[0], inH = xH >= FINISH, inG = xG >= FINISH;
     result = hitH && hitG ? 'Both crashed: draw.' : hitH ? 'You crashed: AI wins.' : hitG ? 'AI crashed: you win!'
       : inH && inG ? 'Photo finish: draw.' : inH ? 'You win!' : inG ? 'AI wins.' : null;
-    $('msg').textContent = `${result ? result + ' ' : ''}Race ${(n / 10).toFixed(1)} s: you ${xH.toFixed(1)} m${bH ? ' ⚡' : ''}, AI ${xG.toFixed(1)} m${bG ? ' ⚡' : ''}, finish ${FINISH} m`;
     if (!result) await sleep(Math.max(0, 100 - (performance.now() - t0)));
   }
-  if (result) banner(/draw/.test(result) ? 'DRAW' : /you win/i.test(result) ? 'YOU WIN!' : 'AI WINS',
-                     /crash/.test(result) ? result.split(':')[0] : `in ${(n / 10).toFixed(1)} s`);
-  else $('msg').textContent = 'Race aborted.';
-  bH = bG = 0; racing = false; $('race').textContent = 'Race the AI';
-};
+  banner(/draw/.test(result) ? 'DRAW' : /you win/i.test(result) ? 'YOU WIN!' : 'AI WINS',
+         `${/crash/.test(result) ? result.split(':')[0] : `in ${(n / 10).toFixed(1)} s`}<br>${again}`);
+  bH = bG = 0; racing = false; idle(); lockUntil = performance.now() + 800;  // so a held tap/key doesn't instantly restart
+}
 
-newField(); frame();
-$('race').disabled = false;
-$('msg').textContent = '';
+newField(); frame(); ready = true;
+banner(`${touch ? 'Tap' : 'Tap or press Space'} to play`,
+       `Race the AI rover to the finish line.<br>${touch ? '◀ ▶ steer, ▲ ▼ speed' : 'W/S or ↑/↓ speed, A/D or ←/→ steer'}`);
 </script>
